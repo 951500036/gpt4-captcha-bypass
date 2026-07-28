@@ -100,6 +100,9 @@ def parse_ticket_status(html: str):
     if not body_text or len(body_text.strip()) < 200 or "城市售票网" not in body_text:
         return 'blocked_or_blank', [], []
 
+    if "等候登入" in body_text or "Waiting for Access" in body_text:
+        return 'in_queue', [], []
+
     if "TencentCaptcha" in html or "captcha" in html.lower() or "尝试太多了" in body_text:
         return 'blocked_or_blank', [], []
         
@@ -171,9 +174,28 @@ def make_chrome():
     driver.set_page_load_timeout(45)
     return driver
 
+def make_chrome_headless():
+    chrome_options = ChromeOptions()
+    chrome_options.add_argument("--window-size=1280,1024")
+    # Anti-detect features to bypass Tencent Captcha/WAF smoothly
+    chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    chrome_options.add_experimental_option('useAutomationExtension', False)
+    
+    driver = webdriver.Chrome(options=chrome_options)
+    
+    # Spoof navigator.webdriver to undefined
+    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+        "source": """
+            Object.defineProperty(navigator, 'webdriver', {
+                get: () => undefined
+            })
+        """
+    })
+    driver.set_page_load_timeout(45)
+    return driver
+
 def make_firefox_fallback():
     firefox_options = FirefoxOptions()
-    firefox_options.add_argument('--headless')
     firefox_options.set_preference("dom.webdriver.enabled", False)
     firefox_options.set_preference("useAutomationExtension", False)
     driver = webdriver.Firefox(options=firefox_options)
@@ -185,12 +207,16 @@ def main():
     print("      城市售票网（URBTIX）本地极精准高频监控脚本 (20秒刷新 - 自带静默自愈版)")
     print("="*60)
     
-    # Use command-line arguments to toggle interactive slide bypass helper mode
-    interactive_mode = "--interactive" in sys.argv
+    # Check if there is an argument that looks like a URL
+    url_arg = [arg for arg in sys.argv[1:] if arg.startswith("http")]
     user_input = ""
+    interactive_mode = False
     
-    if interactive_mode:
-        print("【交互启动模式】请输入你想监控的 URBTIX 网页链接（例如 https://www.urbtix.hk/event-detail/XXXXX/）")
+    if url_arg:
+        user_input = url_arg[0]
+    elif sys.stdin.isatty() and "--daemon" not in sys.argv:
+        interactive_mode = True
+        print("请输入你想监控的 URBTIX 网页链接（例如 https://www.urbtix.hk/event-detail/XXXXX/）")
         print("如直接按【回车（Enter）】，将默认监控古天乐演唱会。")
         print("="*60)
         try:
@@ -251,32 +277,51 @@ def main():
     exception_count = 0
     block_alert_sent = False
     exception_alert_sent = False
+    status = None
+    total_scans = 0
     
     while True:
         try:
             if driver is None:
-                print(f"[{now()}] 正在初始化无头后台浏览器...", flush=True)
+                print(f"[{now()}] 正在初始化可视化浏览器窗口...", flush=True)
                 try:
-                    driver = make_firefox_fallback()
-                    print(f"[{now()}] 守护浏览器初始化完毕。", flush=True)
+                    driver = make_chrome_headless()
+                    print(f"[{now()}] 守护浏览器 (Chrome) 初始化完毕。", flush=True)
                 except Exception as e:
-                    print(f"[{now()}] 启动守护浏览器异常: {e}. 5秒后重试...", flush=True)
-                    time.sleep(5)
-                    continue
+                    print(f"[{now()}] 启动 Chrome 失败 ({e})。尝试启动 Firefox 作为备用...", flush=True)
+                    try:
+                        driver = make_firefox_fallback()
+                        print(f"[{now()}] 守护浏览器 (Firefox) 初始化完毕。", flush=True)
+                    except Exception as e2:
+                        print(f"[{now()}] 启动守护浏览器异常: {e2}. 5秒后重试...", flush=True)
+                        time.sleep(5)
+                        continue
                     
                 driver.get(url_to_monitor)
-                time.sleep(5)
+                time.sleep(10)
                 
             # Perform scan
-            driver.refresh()
-            time.sleep(5)
+            if status != 'in_queue':
+                driver.refresh()
+                time.sleep(10)
+            else:
+                # If we are in the queue, sleep and wait for the page's auto-retry JS to proceed
+                print(f"[{now()}] [排队中] 处于城市售票网等候登入队列中，保持页面不刷新以维持队列位置...", flush=True)
+                time.sleep(10)
             
+            total_scans += 1
             html = driver.page_source
             status, available_list, sold_out_list = parse_ticket_status(html)
             
+            if status == 'in_queue':
+                consecutive_blocks = 0  # It is queue page, not an actual block!
+                print(f"[{now()}] [第 {total_scans} 次检测] 等候登入队列自动轮询中...", flush=True)
+                time.sleep(5)
+                continue
+                
             if status == 'blocked_or_blank':
                 consecutive_blocks += 1
-                print(f"[{now()}] [提示] 网页加载为空、在加载中或触发验证码 (连续 {consecutive_blocks} 次)。", flush=True)
+                print(f"[{now()}] [第 {total_scans} 次检测] [提示] 网页加载为空、在加载中或触发验证码 (连续 {consecutive_blocks} 次)。", flush=True)
                 
                 if consecutive_blocks >= 15:
                     if not block_alert_sent:
@@ -305,7 +350,7 @@ def main():
             exception_alert_sent = False
             
             total_count = len(available_list) + len(sold_out_list)
-            print(f"[{now()}] 检测成功！共找到 {total_count} 个场次。", flush=True)
+            print(f"[{now()}] [第 {total_scans} 次检测] 检测成功！共找到 {total_count} 个场次。", flush=True)
             
             if available_list:
                 print(f"      🎉 [有票可购] 场次: {', '.join(available_list)}", flush=True)
@@ -323,6 +368,8 @@ def main():
                     send_alert(subject, body)
                     last_state = 'available'
             else:
+                if sold_out_list:
+                    print(f"      ❌ [已售罄/无票] 场次: {', '.join(sold_out_list)}", flush=True)
                 last_state = 'sold_out'
                 
         except (TimeoutException, WebDriverException) as e:
