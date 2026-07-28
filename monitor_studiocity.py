@@ -52,7 +52,7 @@ def make_driver():
     opts.add_argument('--headless')
     opts.add_argument('--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/119.0')
     driver = webdriver.Firefox(options=opts)
-    driver.set_page_load_timeout(35)
+    driver.set_page_load_timeout(45) # Increased to 45 seconds
     return driver
 
 def check_event_status(html: str):
@@ -117,7 +117,7 @@ def check_event_status(html: str):
 
 def main():
     print("="*80)
-    print("      新濠影滙 (Studio City Macau) SUPER JUNIOR-83z 门票监控系统")
+    print("      新濠影滙 (Studio City Macau) SUPER JUNIOR-83z 门票监控系统 (性能优化版)")
     print("="*80)
     print(f"监控目标: {TARGET_URL}")
     print(f"轮询间隔: {INTERVAL} 秒")
@@ -168,9 +168,23 @@ def main():
             else:
                 last_state = 'sold_out'
                 
-        except (TimeoutException, WebDriverException) as e:
+        except TimeoutException as e:
             consecutive_errors += 1
-            print(f"[{now()}] 浏览器加载异常 (连续 {consecutive_errors} 次): {e}", flush=True)
+            print(f"[{now()}] 页面加载超时 (连续 {consecutive_errors} 次). 保持并复用浏览器...", flush=True)
+            if consecutive_errors >= 15:
+                if not error_alert_sent:
+                    subject = "⚠️ 【新濠影滙监控故障】页面加载持续超时"
+                    body = (
+                        f"【监控故障提醒】\n\n"
+                        f"您监控的新濠影滙页面连续 15 次发生页面加载超时！\n"
+                        f"可能该网站网络过慢，请检查运行状态。"
+                    )
+                    send_alert(subject, body)
+                    error_alert_sent = True
+                    
+        except WebDriverException as e:
+            consecutive_errors += 1
+            print(f"[{now()}] 浏览器运行异常 (连续 {consecutive_errors} 次): {e}. 重新初始化...", flush=True)
             try:
                 if driver is not None:
                     driver.quit()
@@ -180,16 +194,16 @@ def main():
             
             if consecutive_errors >= 15:
                 if not error_alert_sent:
-                    subject = "⚠️ 【新濠影滙监控故障】页面加载发生持续异常"
+                    subject = "⚠️ 【新濠影滙监控故障】浏览器运行发生持续异常"
                     body = (
                         f"【监控故障提醒】\n\n"
-                        f"您监控的新濠影滙页面连续 15 次发生浏览器/网络加载错误！\n"
+                        f"您监控的新濠影滙页面连续 15 次发生浏览器运行错误！\n"
                         f"错误信息: {e}\n\n"
                         f"可能该网站对服务器节点进行了限制，请检查运行状态。"
                     )
                     send_alert(subject, body)
                     error_alert_sent = True
-                time.sleep(20)
+                time.sleep(10)
                 
         except Exception as e:
             print(f"[{now()}] 监控循环发生非预期错误: {e}", flush=True)
